@@ -33,6 +33,9 @@ import { loadGuestDraft, saveGuestDraft, clearGuestDraft } from '../lib/guestSto
 import { openDB } from '../lib/sync/store.js';   // single IDB opener (v4) — see store.js
 import { serializeOodbo, parseOodbo } from '../lib/sync/canonical.js';   // single serializer
 import { getEngine } from '../lib/sync/client.js';
+import { diffChapterContent } from '../lib/docDiff.js';   // word-level redline (shared with Review/Conflict)
+import { LIVE_ID, liveDraft, findDraft, makeDraft, makeLiveChanges, renameDraftChanges, deleteDraftChanges } from '../lib/versions.js';
+import { defaultDraftLabel } from '../lib/names.js';
 import { saveForwardDraft, loadForwardDraft, clearForwardDraft } from '../lib/forwardDraft.js';
 import OfflineBanner from './OfflineBanner.jsx';
 import ReconnectBanner from './ReconnectBanner.jsx';
@@ -907,7 +910,15 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
     const v = parseFloat(localStorage.getItem(`fwd:zoom:${user?.email || ''}`));
     return isNaN(v) ? 1 : v;
   });
-  const [annPanelOpen, setAnnPanelOpen]   = useState(!!welcomeProject); // open by default for guests
+  // The right-hand panel is a single surface with three states: none / notes / versions
+  // (mutually exclusive). annPanelOpen is derived so the existing Notes code reads unchanged.
+  const [panelMode, setPanelMode]         = useState(welcomeProject ? 'notes' : 'none'); // open notes by default for guests
+  const annPanelOpen = panelMode === 'notes';
+  const [compareVersionId, setCompareVersionId] = useState(null); // version being redlined against live
+  const [renamingVersionId, setRenamingVersionId] = useState(null);
+  const [renameInput, setRenameInput]     = useState('');
+  const [editorRebuildTick, setEditorRebuildTick] = useState(0); // bump to force the editor DOM to rebuild from state
+  const [viewDraftId, setViewDraftId]     = useState(null); // which section draft is open in the editor (null = live). UI-only, never synced.
   const [addingAnn, setAddingAnn]         = useState(false);
   const [annInput, setAnnInput]           = useState('');
   const [annHint,  setAnnHint]            = useState('');
@@ -942,7 +953,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
   // resolves) — cached once per mount so its chapters/annotations array keep a
   // stable identity across renders. newProject() called directly here would
   // return a brand-new object (new id, new empty annotations array) on every
-  // render, which several effects further down key off activeChapter.annotations
+  // render, which several effects further down key off openDraft.annotations
   // by reference — a fresh reference each render made those effects think their
   // dependency changed every time, triggering setState in a loop (React's
   // "Maximum update depth exceeded").
@@ -1274,6 +1285,13 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
 
   const activeChapter = project.chapters.find(c => c.id === (isReadOnly ? activeWelcomeChapterId : project.activeChapterId))
     || project.chapters[0];
+
+  // The draft of the active section currently OPEN in the editor (null/LIVE_ID = the live draft).
+  // The editor body reads this, not chapter.content directly, so you can open and edit any draft.
+  // Which draft is open is pure UI state (viewDraftId) — viewing never mutates or syncs anything;
+  // only an actual edit (routed through patchDraft) does. Falls back to live if the id went away.
+  const openDraft = (activeChapter && findDraft(activeChapter, viewDraftId)) || (activeChapter && liveDraft(activeChapter)) || { id: LIVE_ID, content: '', annotations: [] };
+  const viewingLive = openDraft.id === LIVE_ID;
 
   // In-project find (Ctrl/Cmd-F): ordered, cyclable hits over the whole in-memory project.
   // Recomputes only while the bar is open — closed → no cost. See src/lib/search.
@@ -1751,8 +1769,8 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
   useEffect(() => {
     const el = editorRef.current;
     if (!el) return;
-    buildEditorDOM(el, activeChapter.content, activeChapter.annotations || []);
-    annIdsRef.current = (activeChapter.annotations || []).map(a => a.id).join(',');
+    buildEditorDOM(el, openDraft.content, openDraft.annotations || []);
+    annIdsRef.current = (openDraft.annotations || []).map(a => a.id).join(',');
     // Apply jump-back-in cursor/mode if one is pending from a jumpTarget
     if (pendingJumpRef.current) {
       const { cursor, mode } = pendingJumpRef.current;
@@ -1777,7 +1795,47 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
       setFindActive({ chapterId, offset, length });
       setTimeout(() => scrollRangeIntoView(offset, length), 80);
     }
-  }, [project.activeChapterId, activeWelcomeChapterId]);
+  }, [project.activeChapterId, activeWelcomeChapterId, editorRebuildTick, viewDraftId]);
+
+  // Opening a section always starts on its live draft (don't carry a draft view across sections).
+  // Exception: a crash-recovery that routes to a specific draft in another section sets this guard
+  // so its section switch doesn't immediately reset the draft it just targeted.
+  const recoveryRouteRef = useRef(false);
+  useEffect(() => {
+    if (recoveryRouteRef.current) { recoveryRouteRef.current = false; return; }
+    setViewDraftId(null);
+  }, [project.activeChapterId]);
+
+  // Write new content to a SPECIFIC draft of a specific chapter (used by crash recovery, which can
+  // target a draft other than the one currently open). Live → chapter.content; else that versions[] entry.
+  function writeDraftContent(chapterId, draftId, newContent, newCursor) {
+    const isLive = draftId == null || draftId === LIVE_ID;
+    const now = new Date().toISOString();
+    setProjects(prev => {
+      const next = prev.map(p => {
+        if (p.id !== activeProjectId) return p;
+        return { ...p, chapters: p.chapters.map(c => {
+          if (c.id !== chapterId) return c;
+          return isLive
+            ? { ...c, content: newContent, cursorPosition: newCursor, updatedAt: now }
+            : { ...c, versions: (c.versions || []).map(v => v.id === draftId ? { ...v, content: newContent, updatedAt: now } : v) };
+        }) };
+      });
+      saveProjectsDirty(next);
+      return next;
+    });
+    setSaved(false);
+  }
+
+  // Give the live draft a name the first time the Drafts panel is opened on a chapter that lacks
+  // one (legacy chapters + freshly created ones). One-time; mirrors how versions get a label.
+  useEffect(() => {
+    if (isReadOnly || !activeChapter) return;
+    if (panelMode === 'versions' && !activeChapter.liveLabel) {
+      updateChapter(activeChapter.id, { liveLabel: defaultDraftLabel(activeChapter.createdAt ? new Date(activeChapter.createdAt) : undefined) });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [panelMode, activeChapter?.id, activeChapter?.liveLabel]);
 
   // Apply jumpTarget from home screen "jump back in" card
   useEffect(() => {
@@ -1856,14 +1914,14 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
 
   // Re-render editor when annotations are added or removed (not just offset-adjusted)
   useEffect(() => {
-    const currentIds = (activeChapter.annotations || []).map(a => a.id).join(',');
+    const currentIds = (openDraft.annotations || []).map(a => a.id).join(',');
     if (currentIds === annIdsRef.current) return;
     annIdsRef.current = currentIds;
     const el = editorRef.current;
     if (!el) return;
     const hasFocus = el.contains(document.activeElement);
     const offset   = hasFocus ? getCursorOffset(el) : null;
-    buildEditorDOM(el, activeChapter.content, activeChapter.annotations || []);
+    buildEditorDOM(el, openDraft.content, openDraft.annotations || []);
     if (offset !== null) setCursorOffset(el, offset);
   }, [activeChapter?.annotations]);
 
@@ -1876,7 +1934,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
     const measure = () => {
       const pageEl   = pageRef.current;
       const editorEl = editorRef.current;
-      const anns     = activeChapter.annotations || [];
+      const anns     = openDraft.annotations || [];
       if (!pageEl || !editorEl || anns.length === 0) { setMarkerYs({}); return; }
       const pageRect = pageEl.getBoundingClientRect();
       const ys = {};
@@ -1889,13 +1947,13 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
         const BAR_H = 5;
         ys[ann.id] = rects.length > 0
           ? Math.max(0, (rects[0].bottom - pageRect.top) / zoom - BAR_H)
-          : PAGE_PAD_PX + estimateLineY(activeChapter.content, ann.start);
+          : PAGE_PAD_PX + estimateLineY(openDraft.content, ann.start);
       }
       setMarkerYs(ys);
     };
     const t = setTimeout(measure, 300);
     return () => clearTimeout(t);
-  }, [activeChapter.annotations, activeChapter.content, zoom, project.activeChapterId]);
+  }, [openDraft.annotations, openDraft.content, zoom, project.activeChapterId]);
 
   // Compute the search-highlight overlay rects from the current match (findActive). Recomputes
   // on zoom / content / chapter change so the highlight tracks the text. No selection, no focus.
@@ -1916,7 +1974,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
         height: r.height / zoom,
       }));
     setFindRects(rects);
-  }, [findActive, project.activeChapterId, activeChapter.content, zoom]);
+  }, [findActive, project.activeChapterId, openDraft.content, zoom]);
 
   // When an annotation is focused, highlight its text with the pastel fill.
   // Nothing shows in the editor until the user clicks a note or margin bar.
@@ -1927,7 +1985,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
       m.style.background = 'transparent';
     });
     if (expandedAnnId) {
-      const ann = (activeChapter.annotations || []).find(a => a.id === expandedAnnId);
+      const ann = (openDraft.annotations || []).find(a => a.id === expandedAnnId);
       el.querySelectorAll('mark[data-ann-ids]').forEach(m => {
         if (m.dataset.annIds.split(',').includes(expandedAnnId)) {
           m.style.background = annIdle(ann?.colorIndex, annPalette);
@@ -2014,17 +2072,41 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
     setSaved(false);
   }
 
+  // Write an edit to whichever draft is OPEN. Live edits go to chapter.content/annotations (and
+  // stamp the chapter's updatedAt); a non-live draft's edits rewrite that versions[] entry and
+  // stamp ONLY that draft's updatedAt, leaving the live draft untouched. Everything syncs because
+  // the hash covers versions.
+  function patchDraft(changes) {
+    if (viewingLive) { updateChapter(activeChapter.id, changes); return; }
+    const now = new Date().toISOString();
+    setProjects(prev => {
+      const next = prev.map(p => {
+        if (p.id !== activeProjectId) return p;
+        return {
+          ...p,
+          chapters: p.chapters.map(c => c.id !== activeChapter.id ? c : {
+            ...c,
+            versions: (c.versions || []).map(v => v.id === viewDraftId ? { ...v, ...changes, updatedAt: now } : v),
+          }),
+        };
+      });
+      saveProjectsDirty(next);
+      return next;
+    });
+    setSaved(false);
+  }
+
   // ── Editor event handlers ──────────────────────────────────────────────────
 
   function handleEditorInput(e) {
     const el      = e.currentTarget;
     const newText = (el.innerText || '').replace(/\n$/, '');
-    const oldText = activeChapter.content;
+    const oldText = openDraft.content;
     const cursor  = getCursorOffset(el);
     const adjusted = adjustAnnotationOffsets(
-      activeChapter.annotations || [], oldText, newText, cursor
+      openDraft.annotations || [], oldText, newText, cursor
     );
-    updateChapter(activeChapter.id, { content: newText, annotations: adjusted });
+    patchDraft({ content: newText, annotations: adjusted });
 
     // Save cursor position debounced — avoids a full state update on every keystroke
     clearTimeout(cursorSaveTimer.current);
@@ -2054,7 +2136,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
       e.preventDefault();
       const el = editorRef.current;
       if (!el) return;
-      const content   = activeChapter.content || '';
+      const content   = openDraft.content || '';
       const cursor    = getCursorOffset(el);
       const lineStart = content.lastIndexOf('\n', cursor - 1) + 1;
       const lineText  = content.slice(lineStart, cursor);
@@ -2070,7 +2152,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
       e.preventDefault();
       const el = editorRef.current;
       if (!el) { document.execCommand('insertText', false, '\n'); return; }
-      const content   = activeChapter.content || '';
+      const content   = openDraft.content || '';
       const cursor    = getCursorOffset(el);
       const lineStart = content.lastIndexOf('\n', cursor - 1) + 1;
       const lineText  = content.slice(lineStart, cursor);
@@ -2316,12 +2398,128 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
   // jump straight into the new-note form rather than making the user
   // click "Add note" as a second step.
   function handleNotesToggle() {
-    if (annPanelOpen) { setAnnPanelOpen(false); return; }
-    setAnnPanelOpen(true);
+    if (panelMode === 'notes') { setPanelMode('none'); return; }
+    setPanelMode('notes');
     if (pendingSelRef.current.start !== pendingSelRef.current.end) {
       startAddAnnotation();
     }
   }
+
+  function handleVersionsToggle() {
+    setPanelMode(m => (m === 'versions' ? 'none' : 'versions'));
+  }
+
+  // ── Section drafts (multi-draft model) ──────────────────────────────────────
+  // A section has several DRAFTS. One is LIVE (●) — its text is what export, share, and the word
+  // count use. You can open and edit ANY draft (▣ = the one you're looking at); opening is pure
+  // view state and edits route to the open draft (patchDraft). Live and open need not be the same.
+  function handleOpenDraft(draftId) {
+    setViewDraftId(draftId === LIVE_ID ? null : draftId);
+  }
+
+  function handleNewDraft() {
+    if (isReadOnly || !activeChapter) return;
+    const draft = makeDraft(openDraft.content, openDraft.annotations);   // a copy of whatever's open
+    updateChapter(activeChapter.id, { versions: [...(activeChapter.versions || []), draft] });
+    setViewDraftId(draft.id);
+    setPanelMode('versions');
+    setEditorRebuildTick(t => t + 1);
+    showHint('New draft — a copy of the one you had open. Edit it freely; your other drafts stay as they are.');
+  }
+
+  function handleMakeLive(versionId) {
+    if (isReadOnly || !activeChapter) return;
+    const changes = makeLiveChanges(activeChapter, versionId);
+    if (!changes) return;
+    updateChapter(activeChapter.id, changes);
+    if (viewDraftId === versionId) setViewDraftId(null);   // the promoted draft IS the live one now
+    setCompareVersionId(null);
+    setEditorRebuildTick(t => t + 1);
+    showHint('Made live — this draft is now what export, sharing, and the word count use.');
+  }
+
+  function startRenameDraft(d) { setRenamingVersionId(d.id); setRenameInput(d.label || ''); }
+  function commitRenameDraft() {
+    if (renamingVersionId != null && activeChapter) {
+      const label = renameInput.trim() || defaultDraftLabel();
+      updateChapter(activeChapter.id, renameDraftChanges(activeChapter, renamingVersionId, label));
+    }
+    setRenamingVersionId(null); setRenameInput('');
+  }
+  function handleDeleteDraft(versionId) {
+    if (isReadOnly || !activeChapter) return;
+    setConfirmDialog({
+      title: 'Delete this draft?', body: 'This can’t be undone.', confirmLabel: 'Delete',
+      onConfirm: () => { updateChapter(activeChapter.id, deleteDraftChanges(activeChapter, versionId)); if (viewDraftId === versionId) setViewDraftId(null); },
+    });
+  }
+
+  // The Drafts body of the shared right-hand panel (sibling to the Notes body).
+  const renderVersionsPanel = () => {
+    const versions = activeChapter?.versions || [];
+    const live     = activeChapter ? liveDraft(activeChapter) : null;
+    // Live first, then the other drafts newest-first.
+    const rows     = live ? [live, ...[...versions].sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))] : [];
+    const fmtDate  = iso => { try { return new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); } catch { return ''; } };
+    const vbtn     = { fontFamily: 'var(--fm)', fontSize: 11, background: 'transparent', border: `1px solid ${th.chromeBorder}`, color: th.chromeMuted, padding: '4px 0', cursor: 'pointer', width: '100%', textAlign: 'center' };
+    return (
+      <>
+        <div style={{ ...s.annPanelHead, borderBottom: `1px solid ${th.chromeBorder}` }}>
+          <span style={{ ...s.annPanelLabel, color: th.chromeMuted }}>Drafts{rows.length ? ` · ${rows.length}` : ''}</span>
+          {!isReadOnly && (
+            <button style={{ ...s.annAddBtn, color: th.chromeMuted }} onMouseDown={e => e.preventDefault()} onClick={handleNewDraft} title="Make a new draft (a copy of the one open now)">+ New draft</button>
+          )}
+          {isMobile && (
+            <button style={{ ...s.annCloseBtn, color: th.chromeMuted }} onClick={() => setPanelMode('none')} aria-label="Close drafts">×</button>
+          )}
+        </div>
+        <div style={s.annList}>
+          {rows.map(d => {
+            const isLive = d.id === LIVE_ID;
+            const isOpen = d.id === openDraft.id;
+            return (
+            <div key={d.id}
+              onClick={() => { if (!isOpen) handleOpenDraft(d.id); }}
+              style={{ ...s.annItem, borderBottom: `1px solid ${th.active}`, padding: '10px 12px', cursor: isOpen ? 'default' : 'pointer', ...(isOpen ? { background: th.active } : {}) }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 3 }}>
+                {isLive && <span title="Live — used by export, share and word count" style={{ width: 8, height: 8, borderRadius: '50%', background: 'var(--ph)', boxShadow: 'var(--glow)', flexShrink: 0 }} />}
+                {renamingVersionId === d.id ? (
+                  <input
+                    style={{ ...s.annFormInput, width: '100%', fontSize: 12 }}
+                    value={renameInput}
+                    autoFocus
+                    onClick={e => e.stopPropagation()}
+                    onChange={e => setRenameInput(e.target.value)}
+                    onBlur={commitRenameDraft}
+                    onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); commitRenameDraft(); } if (e.key === 'Escape') { setRenamingVersionId(null); setRenameInput(''); } }}
+                  />
+                ) : (
+                  <span style={{ fontFamily: 'var(--fm)', fontSize: 13, color: th.chromeText, fontWeight: 500, flex: 1 }}>{d.label || (isLive ? 'Live draft' : 'Untitled draft')}</span>
+                )}
+                {isOpen && <span title="The draft you're editing" style={{ fontFamily: 'var(--fm)', fontSize: 10, color: 'var(--ph)', border: '1px solid var(--ph)', borderRadius: 2, padding: '0 5px', textShadow: 'var(--glow)', flexShrink: 0 }}>editing</span>}
+              </div>
+              <div style={{ fontFamily: 'var(--fm)', fontSize: 10, color: th.chromeFaint, margin: '0 0 8px' }}>
+                created {fmtDate(d.createdAt)} · updated {fmtDate(d.updatedAt || d.createdAt)}
+              </div>
+              {!isReadOnly && (
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }} onClick={e => e.stopPropagation()}>
+                  {!isLive && <button style={vbtn} onClick={() => setCompareVersionId(d.id)}>Compare</button>}
+                  {!isLive && <button style={vbtn} onClick={() => handleMakeLive(d.id)}>Make live</button>}
+                  <button style={vbtn} onClick={() => startRenameDraft(d)}>Rename</button>
+                  {!isLive && <button style={{ ...vbtn, color: th.danger }} onClick={() => handleDeleteDraft(d.id)}>Delete</button>}
+                </div>
+              )}
+            </div>
+            );
+          })}
+          {versions.length === 0 && !isReadOnly && (
+            <p style={s.annEmpty}>This section has one draft. “+ New draft” makes a copy you can rewrite while keeping this one.</p>
+          )}
+        </div>
+      </>
+    );
+  };
 
   function startAddAnnotation() {
     const { start, end, anchorType = 'content' } = pendingSelRef.current;
@@ -2331,11 +2529,11 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
     }
     // Enforce per-line limit
     if (anchorType !== 'title') {
-      const content   = activeChapter.content;
+      const content   = openDraft.content;
       const lineStart = content.lastIndexOf('\n', start - 1) + 1;
       const nlEnd     = content.indexOf('\n', start);
       const lineEnd   = nlEnd === -1 ? content.length : nlEnd;
-      const lineCount = (activeChapter.annotations || []).filter(a =>
+      const lineCount = (openDraft.annotations || []).filter(a =>
         a.anchorType !== 'title' && a.start >= lineStart && a.start < lineEnd
       ).length;
       if (lineCount >= MAX_LINE_ANNOTATIONS) {
@@ -2351,14 +2549,14 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
   // Colour a new annotation by its position within its line group — offset each row by 1 so no two
   // vertically adjacent bars share a colour. Deterministic, so the draft form can preview the swatch.
   function annColorIndex(start, anchorType) {
-    const existingAnns = activeChapter.annotations || [];
+    const existingAnns = openDraft.annotations || [];
     let pos;
     if (anchorType === 'title') {
       pos = existingAnns.filter(a => a.anchorType === 'title').length;
     } else {
-      const lineStart = activeChapter.content.lastIndexOf('\n', start - 1) + 1;
-      const nlEnd     = activeChapter.content.indexOf('\n', start);
-      const lineEnd   = nlEnd === -1 ? activeChapter.content.length : nlEnd;
+      const lineStart = openDraft.content.lastIndexOf('\n', start - 1) + 1;
+      const nlEnd     = openDraft.content.indexOf('\n', start);
+      const lineEnd   = nlEnd === -1 ? openDraft.content.length : nlEnd;
       pos = existingAnns.filter(a => a.anchorType !== 'title' && a.start >= lineStart && a.start < lineEnd).length;
     }
     const pLen = annPalette.length;
@@ -2369,7 +2567,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
     const raw = pendingSelRef.current;
     if (raw.start === raw.end) return;
     const anchorType = raw.anchorType || 'content';
-    const sourceText = anchorType === 'title' ? activeChapter.title : activeChapter.content;
+    const sourceText = anchorType === 'title' ? activeChapter.title : openDraft.content;
     const { start, end } = snapRange(sourceText, raw.start, raw.end);   // trim + snap to word boundaries
     if (start === end) return;
     const anchorText = sourceText.slice(start, end);
@@ -2380,8 +2578,8 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
       colorIndex,
       note:       annInput.trim(), createdAt: new Date().toISOString()
     };
-    updateChapter(activeChapter.id, {
-      annotations: [...(activeChapter.annotations || []), ann]
+    patchDraft({
+      annotations: [...(openDraft.annotations || []), ann]
     });
     setAddingAnn(false);
     setAnnInput('');
@@ -2390,8 +2588,8 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
   }
 
   function deleteAnnotation(annId) {
-    updateChapter(activeChapter.id, {
-      annotations: (activeChapter.annotations || []).filter(a => a.id !== annId)
+    patchDraft({
+      annotations: (openDraft.annotations || []).filter(a => a.id !== annId)
     });
     if (expandedAnnId === annId) setExpandedAnnId(null);
     if (editingAnnId  === annId) setEditingAnnId(null);
@@ -2418,7 +2616,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
         const measuredY = markerYs[ann.id];
         const scrollY   = measuredY !== undefined
           ? measuredY * zoom
-          : (PAGE_PAD_PX + estimateLineY(activeChapter.content, ann.start)) * zoom;
+          : (PAGE_PAD_PX + estimateLineY(openDraft.content, ann.start)) * zoom;
         mainScrollRef.current.scrollTop = Math.max(0, scrollY - 180);
       }
     }
@@ -2448,7 +2646,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
         const ch  = project.chapters.find(c => c.id === hit.chapterId);
         const ann = ch?.annotations?.find(a => a.id === hit.annotationId);
         if (!ann) return;
-        setAnnPanelOpen(true); setExpandedAnnId(ann.id); setEditingAnnId(null);  // expandedAnnId highlights its anchor
+        setPanelMode('notes'); setExpandedAnnId(ann.id); setEditingAnnId(null);  // expandedAnnId highlights its anchor
         if (ann.anchorType !== 'title') {
           const len = Math.max(1, (ann.end ?? ann.start) - ann.start);
           setFindActive({ chapterId: hit.chapterId, offset: ann.start, length: len });
@@ -2502,7 +2700,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
       setExpandedAnnId(null);
       setEditingAnnId(null);
     } else {
-      setAnnPanelOpen(true);
+      setPanelMode('notes');
       setExpandedAnnId(ann.id);
       setEditingAnnId(null); // open in read mode; user must click Edit to write
     }
@@ -2514,8 +2712,8 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
   }
 
   function saveAnnotationEdit(annId) {
-    updateChapter(activeChapter.id, {
-      annotations: (activeChapter.annotations || []).map(a =>
+    patchDraft({
+      annotations: (openDraft.annotations || []).map(a =>
         a.id === annId ? { ...a, note: editingNote.trim() } : a
       )
     });
@@ -2540,11 +2738,12 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
       // closure's activeChapter is stale — which made a cold-start resume silently miss.
       const proj    = projectRef.current;
       const chId    = proj?.activeChapterId;
-      const chapter = proj?.chapters?.find(c => c.id === chId);
       const d = proj?.id ? await loadForwardDraft(proj.id) : null;
-      if (d && d.chapterId === chId && d.text?.trim()) {
+      // Only auto-resume a pending tear into the SAME draft it was written on — otherwise a tear
+      // from an alternate draft would be injected into whichever draft you're now in.
+      if (d && d.chapterId === chId && (d.draftId ?? LIVE_ID) === openDraft.id && d.text?.trim()) {
         preFocusCursorRef.current = typeof d.cursor === 'number'
-          ? Math.min(d.cursor, (chapter?.content || '').length)
+          ? Math.min(d.cursor, (openDraft.content || '').length)
           : preFocusCursorRef.current;
         setFocusResumeText(d.text);
         setDraftRecovery(null);   // entering Forward supersedes the standalone recovery prompt
@@ -2554,10 +2753,12 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
   }
 
   function openFocusMode() {
+    // Forward Mode writes whichever draft is OPEN — its prefix and publish target are openDraft,
+    // so you forward-write the draft you're actually in, live or not.
     const el = editorRef.current;
     preFocusCursorRef.current = el
-      ? (getCursorOffset(el) ?? (activeChapter.content?.length ?? 0))
-      : (activeChapter.content?.length ?? 0);
+      ? (getCursorOffset(el) ?? (openDraft.content?.length ?? 0))
+      : (openDraft.content?.length ?? 0);
     enterForward();
   }
 
@@ -2589,7 +2790,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
       clearForwardDraft(sess.projectId, sess.chapterId);
       return;
     }
-    pendingDraftRef.current = { projectId: sess.projectId, chapterId: sess.chapterId, cursor: sess.cursor, text };
+    pendingDraftRef.current = { projectId: sess.projectId, chapterId: sess.chapterId, cursor: sess.cursor, text, draftId: sess.draftId ?? LIVE_ID };
     const fire = () => { clearDraftTimers(); if (pendingDraftRef.current) saveForwardDraft(pendingDraftRef.current); };
     // Trailing debounce: fire ~400ms after you stop, so a pause captures the final state promptly.
     if (focusDraftTimer.current) clearTimeout(focusDraftTimer.current);
@@ -2616,11 +2817,13 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
   function resumeForwardDraft() {
     const d = draftRecovery; if (!d) return;
     setDraftRecovery(null);
-    if (d.chapterId && d.chapterId !== project.activeChapterId && project.chapters.some(c => c.id === d.chapterId)) {
-      updateProject({ activeChapterId: d.chapterId });
-    }
-    const ch = project.chapters.find(c => c.id === d.chapterId);
-    preFocusCursorRef.current = typeof d.cursor === 'number' ? Math.min(d.cursor, (ch?.content || '').length) : (ch?.content || '').length;
+    const draftId   = d.draftId ?? LIVE_ID;
+    const switching = d.chapterId && d.chapterId !== project.activeChapterId && project.chapters.some(c => c.id === d.chapterId);
+    if (switching) { recoveryRouteRef.current = true; updateProject({ activeChapterId: d.chapterId }); }
+    setViewDraftId(draftId === LIVE_ID ? null : draftId);   // resume into the draft the tear came from
+    const ch   = project.chapters.find(c => c.id === d.chapterId);
+    const base = (ch ? findDraft(ch, draftId)?.content : null) ?? ch?.content ?? '';
+    preFocusCursorRef.current = typeof d.cursor === 'number' ? Math.min(d.cursor, base.length) : base.length;
     setFocusResumeText(d.text);
     setFocusOpen(true);
   }
@@ -2629,29 +2832,25 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
     setDraftRecovery(null);
     const ch = project.chapters.find(c => c.id === d.chapterId) || activeChapter;
     if (!ch) { clearForwardDraft(d.projectId, d.chapterId); return; }
-    const content    = ch.content || '';
+    const draftId    = d.draftId ?? LIVE_ID;
+    const dr         = findDraft(ch, draftId) || liveDraft(ch);
+    const content    = dr.content || '';
     const at         = typeof d.cursor === 'number' ? Math.min(d.cursor, content.length) : content.length;
     const before     = content.slice(0, at), after = content.slice(at);
     const insert     = (before.length > 0 && !/\s$/.test(before)) ? ' ' + d.text : d.text;
     const newContent = before + insert + after;
     const newCursor  = before.length + insert.length;
-    updateChapter(ch.id, { content: newContent, cursorPosition: newCursor });
-    // The editor is an uncontrolled contenteditable, so a state change alone is invisible.
-    if (ch.id === project.activeChapterId) {
-      // Content-only change to the active chapter doesn't trip the switch effect — rebuild the DOM.
-      requestAnimationFrame(() => {
-        const el = editorRef.current;
-        if (!el) return;
-        buildEditorDOM(el, newContent, ch.annotations || []);
-        el.focus();
-        setCursorOffset(el, newCursor);
-        scrollCursorIntoView(mainScrollRef.current);
-      });
-    } else {
-      // A different chapter: switching to it fires the "re-render on section switch" effect,
-      // which rebuilds the DOM from the (now updated) content.
-      updateProject({ activeChapterId: ch.id });
-    }
+    writeDraftContent(ch.id, draftId, newContent, newCursor);   // insert into the right draft
+    const switching = ch.id !== project.activeChapterId;
+    if (switching) { recoveryRouteRef.current = true; updateProject({ activeChapterId: ch.id }); }
+    setViewDraftId(draftId === LIVE_ID ? null : draftId);
+    setEditorRebuildTick(t => t + 1);   // rebuild the editor DOM to the recovered draft
+    requestAnimationFrame(() => {
+      const el = editorRef.current; if (!el) return;
+      el.focus();
+      setCursorOffset(el, newCursor);
+      scrollCursorIntoView(mainScrollRef.current);
+    });
     clearForwardDraft(d.projectId, d.chapterId);
   }
   function discardForwardDraft() {
@@ -2662,7 +2861,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
   // Capture the session key when Forward opens; reset the resume seed when it closes.
   useEffect(() => {
     if (focusOpen) {
-      focusSessionRef.current = { projectId: activeProjectId, chapterId: activeChapter?.id || null, cursor: preFocusCursorRef.current };
+      focusSessionRef.current = { projectId: activeProjectId, chapterId: activeChapter?.id || null, cursor: preFocusCursorRef.current, draftId: viewDraftId ?? LIVE_ID };
       // Hold the cover THROUGH FocusMode's ~280ms fade-in — the overlay is semi-transparent while
       // it fades, so clearing the cover immediately lets the editor bleed through (the "project
       // flash"). Drop it once FocusMode is opaque. (z790 cover sits just under FocusMode's z800.)
@@ -2730,18 +2929,18 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
       restoreCursorAfterFocus(text.length);
     } else {
       const insertAt     = preFocusCursorRef.current;
-      const content      = activeChapter.content || '';
+      const content      = openDraft.content || '';
       const before       = content.slice(0, insertAt);
       const after        = content.slice(insertAt);
       // Prepend a space if the cursor sits immediately after a non-whitespace character
       const insertText   = (before.length > 0 && !/\s$/.test(before)) ? ' ' + text : text;
       const newContent   = before + insertText + after;
       const newCursorPos = before.length + insertText.length;
-      updateChapter(activeChapter.id, { content: newContent, cursorPosition: newCursorPos });
+      patchDraft({ content: newContent, cursorPosition: newCursorPos });
       // Contenteditable is uncontrolled — update the DOM directly
       const el = editorRef.current;
       if (el) {
-        buildEditorDOM(el, newContent, activeChapter.annotations || []);
+        buildEditorDOM(el, newContent, openDraft.annotations || []);
         // Focus and place cursor at end of inserted text, then scroll it into view
         el.focus();
         setCursorOffset(el, newCursorPos);
@@ -2768,7 +2967,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
 
   const displayName = user ? (user.name || user.email.split('@')[0]) : null;
   const totalWords  = project.chapters.reduce((n, c) => n + countWords(c.content), 0);
-  const activeAnns  = [...(activeChapter.annotations || [])].sort((a, b) => {
+  const activeAnns  = [...(openDraft.annotations || [])].sort((a, b) => {
     if (a.anchorType === 'title' && b.anchorType !== 'title') return -1;
     if (b.anchorType === 'title' && a.anchorType !== 'title') return  1;
     return a.start - b.start;
@@ -2937,6 +3136,11 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
                   style={{ ...s.notesBtn, color: th.chromeMuted, border: `1px solid ${th.chromeBorder}`, ...(annPanelOpen ? { background: th.primaryBg, color: th.primaryText, border: `1px solid ${th.primaryBg}` } : {}) }}
                   onClick={handleNotesToggle}
                 >Notes{annCount > 0 ? ` · ${annCount}` : ''}</button>
+                <button
+                  style={{ ...s.notesBtn, color: th.chromeMuted, border: `1px solid ${th.chromeBorder}`, ...(panelMode === 'versions' ? { background: th.primaryBg, color: th.primaryText, border: `1px solid ${th.primaryBg}` } : {}) }}
+                  onClick={handleVersionsToggle}
+                  title="Keep old drafts of this section"
+                >Drafts · {(activeChapter?.versions?.length || 0) + 1}</button>
                 <span style={s.guestHintWrap}>
                   <button style={{ ...s.focusBtn, background: th.primaryBg, color: th.primaryText, border: `1px solid ${th.primaryBg}` }} onClick={openFocusMode}>Forward Mode</button>
                   {guestHintEl}
@@ -3002,6 +3206,11 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
                   style={{ ...s.notesBtn, minWidth: 74, textAlign: 'center', color: th.chromeMuted, border: `1px solid ${th.chromeBorder}`, ...(annPanelOpen ? { background: th.primaryBg, color: th.primaryText, border: `1px solid ${th.primaryBg}` } : {}) }}
                   onClick={handleNotesToggle}
                 >Notes{annCount > 0 ? ` · ${annCount}` : ''}</button>
+                <button
+                  style={{ ...s.notesBtn, minWidth: 74, textAlign: 'center', color: th.chromeMuted, border: `1px solid ${th.chromeBorder}`, ...(panelMode === 'versions' ? { background: th.primaryBg, color: th.primaryText, border: `1px solid ${th.primaryBg}` } : {}) }}
+                  onClick={handleVersionsToggle}
+                  title="Keep old drafts of this section"
+                >Drafts · {(activeChapter?.versions?.length || 0) + 1}</button>
                 <span style={s.guestHintWrap}>
                   <button data-tour="forward" style={{ ...s.focusBtn, minWidth: 92, textAlign: 'center', background: th.primaryBg, color: th.primaryText, border: `1px solid ${th.primaryBg}` }} onClick={openFocusMode}>Forward Mode</button>
                   {guestHintEl}
@@ -3376,7 +3585,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
         <main style={s.main}>
           <div
             ref={mainScrollRef}
-            style={{ ...s.mainScroll, background: th.shell, ...(isMobile ? { padding: 0, paddingBottom: annPanelOpen ? '55vh' : 0 } : {}) }}
+            style={{ ...s.mainScroll, background: th.shell, ...(isMobile ? { padding: 0, paddingBottom: panelMode !== 'none' ? '55vh' : 0 } : {}) }}
             onClick={e => { if (e.target === e.currentTarget) editorRef.current?.focus(); }}
           >
             <div
@@ -3450,7 +3659,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
                     maxLength={50}
                     readOnly={isReadOnly}
                     onChange={isReadOnly ? undefined : (e => updateChapter(activeChapter.id, { title: e.target.value }))}
-                    onFocus={() => { if (!isReadOnly && isMobile && annPanelOpen) setAnnPanelOpen(false); }}
+                    onFocus={() => { if (!isReadOnly && isMobile && panelMode !== 'none') setPanelMode('none'); }}
                     onMouseUp={isReadOnly ? undefined : (() => captureSelection('title'))}
                     onSelect={isReadOnly ? undefined : (() => captureSelection('title'))}
                     onKeyDown={isReadOnly ? undefined : (e => {
@@ -3504,7 +3713,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
                 suppressContentEditableWarning
                 className="fwd-editor"
                 style={{ ...s.editor, color: th.pageText, ...(isReadOnly ? { cursor: 'default', userSelect: 'text' } : {}) }}
-                onFocus={isReadOnly ? undefined : (() => { if (isMobile && annPanelOpen) setAnnPanelOpen(false); })}
+                onFocus={isReadOnly ? undefined : (() => { if (isMobile && panelMode !== 'none') setPanelMode('none'); })}
                 onInput={isReadOnly ? undefined : handleEditorInput}
                 onKeyDown={isReadOnly ? undefined : handleEditorKeyDown}
                 onPaste={isReadOnly ? undefined : handleEditorPaste}
@@ -3518,8 +3727,8 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
           </div>
         </main>
 
-        {/* Annotations panel */}
-        {annPanelOpen && (
+        {/* Right-hand panel — one surface, two bodies (Notes / Versions) */}
+        {panelMode !== 'none' && (
           <>
             <aside style={{
               ...s.annPanel,
@@ -3542,6 +3751,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
             }}>
             {/* Drag handle pill — signals bottom sheet on mobile */}
             {isMobile && <div style={{ ...s.sheetHandle, background: th.chromeFaint }} />}
+            {panelMode === 'notes' && (<>
             <div style={{ ...s.annPanelHead, borderBottom: `1px solid ${th.chromeBorder}` }}>
               <span style={{ ...s.annPanelLabel, color: th.chromeMuted }}>Notes{activeAnns.length > 0 ? ` · ${activeAnns.length}` : ''}</span>
               {!isReadOnly && (
@@ -3555,7 +3765,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
               {isMobile && (
                 <button
                   style={{ ...s.annCloseBtn, color: th.chromeMuted }}
-                  onClick={() => setAnnPanelOpen(false)}
+                  onClick={() => setPanelMode('none')}
                   aria-label="Close notes"
                 >×</button>
               )}
@@ -3570,7 +3780,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
             {addingAnn && (
               <div style={{ ...s.annForm, borderBottom: `1px solid ${th.chromeBorder}` }}>
                 {(() => {
-                  const src = pendingSelRef.current.anchorType === 'title' ? activeChapter.title : activeChapter.content;
+                  const src = pendingSelRef.current.anchorType === 'title' ? activeChapter.title : openDraft.content;
                   const { start, end } = snapRange(src, pendingSelRef.current.start, pendingSelRef.current.end);
                   const t  = src.slice(start, end);
                   const ci = annColorIndex(start, pendingSelRef.current.anchorType || 'content');
@@ -3657,6 +3867,8 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
                 );
               })}
             </div>
+            </>)}
+            {panelMode === 'versions' && renderVersionsPanel()}
             </aside>
           </>
         )}
@@ -3749,6 +3961,38 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
           </div>
         </div>
       )}
+
+      {/* Compare a section version against the live draft — reuses the shared word-level redline */}
+      {compareVersionId && activeChapter && (() => {
+        const v = (activeChapter.versions || []).find(x => x.id === compareVersionId);
+        if (!v) return null;
+        // old = the version, new = the LIVE draft → "added" is written since the version,
+        // "removed" was in the version but is gone from the live draft. Always vs live (chapter
+        // content), regardless of which draft is open in the editor.
+        const parts = diffChapterContent(activeChapter.content || '', v.content || '');
+        return (
+          <div style={dg.overlay} onClick={() => setCompareVersionId(null)}>
+            <BodyScrollLock />
+            <div style={{ ...dg.box, maxWidth: 680, width: 'calc(100vw - 32px)', boxSizing: 'border-box' }} onClick={e => e.stopPropagation()}>
+              <p style={dg.title}>Compare: “{v.label || 'version'}” → Live</p>
+              <div style={dg.rule} />
+              <p style={{ ...dg.body, display: 'flex', gap: 14, flexWrap: 'wrap' }}>
+                <span><span style={{ background: 'rgba(90,200,90,0.28)', padding: '0 4px' }}>added</span> in Live</span>
+                <span><span style={{ background: 'rgba(220,70,70,0.28)', textDecoration: 'line-through', padding: '0 4px' }}>removed</span> since this version</span>
+              </p>
+              <div style={{ fontFamily: 'var(--fm)', fontSize: 13, lineHeight: 1.7, whiteSpace: 'pre-wrap', maxHeight: '50vh', overflow: 'auto', border: `1px solid ${th.chromeBorder}`, padding: 12, color: th.chromeText }}>
+                {parts.map((p, i) => (
+                  <span key={i} style={p.added ? { background: 'rgba(90,200,90,0.28)', textDecoration: 'underline' } : p.removed ? { background: 'rgba(220,70,70,0.28)', textDecoration: 'line-through', opacity: 0.85 } : undefined}>{p.value}</span>
+                ))}
+              </div>
+              <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 14 }}>
+                <button style={btn(th, 'ghost', { mobile: isMobile })} onClick={() => setCompareVersionId(null)}>Keep Live</button>
+                {!isReadOnly && <button style={btn(th, 'primary', { mobile: isMobile })} onClick={() => handleMakeLive(v.id)}>Make this draft live</button>}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Share modal */}
       {shareModal && (() => {
@@ -3922,7 +4166,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
           }}
           journalMode={isJournal}
           autoPublish={focusAutoPublish}
-          prefix={(activeChapter?.content || '').slice(0, preFocusCursorRef.current)}
+          prefix={(openDraft?.content || '').slice(0, preFocusCursorRef.current)}
           initialText={focusResumeText}
           onDraftChange={onFocusDraftChange}
         />

@@ -20,8 +20,12 @@
 // Field classification (format v1), grounded in what the serializer emits. Deviates
 // from spec §3.4 by owner decision: createdAt/updatedAt and `type` are NOT hashed.
 //   HASHED:
-//     project:    id, title, conflictOf (only when set — see canonicalModel)
-//     chapter:    id, level, ordering (array position), title, content
+//     project:    id, title, conflictOf (only when set — see canonicalModel),
+//                 tags (only when non-empty; order-insensitive — hashed sorted)
+//     chapter:    id, level, ordering (array position), title, content,
+//                 liveLabel (the live draft's name; only when set)
+//     version:    id, label, content, annotations (a section draft; per chapter; only when the
+//                 chapter has versions; createdAt/updatedAt NOT hashed)
 //     annotation: id, start, end, anchorType, colorIndex, anchorText, note
 //   EXCLUDED (present in the file / model, but must not trigger sync):
 //     activeChapterId  — ephemeral UI state (which chapter is open).
@@ -58,18 +62,34 @@ function genId() {
 // Byte-for-byte identical to the legacy projectToXml in both Editor.jsx and App.jsx.
 // Verified by parity tests before any call site is swapped (Phase 5).
 export function serializeOodbo(project) {
-  const chapters = (project.chapters || []).map(ch => {
-    const anns = (ch.annotations || []).map(ann => `
+  // Annotation block, factored so a chapter's notes and a version-snapshot's notes serialize
+  // identically. The chapter form is byte-for-byte the legacy projectToXml output.
+  const annsXml = (anns) => (anns || []).map(ann => `
         <annotation id="${xe(ann.id)}" start="${ann.start}" end="${ann.end}" anchorType="${xe(ann.anchorType)}" colorIndex="${ann.colorIndex || 0}" createdAt="${xe(ann.createdAt)}">
           <anchorText>${xe(ann.anchorText)}</anchorText>
           <note>${xe(ann.note)}</note>
         </annotation>`).join('');
+
+  const chapters = (project.chapters || []).map(ch => {
+    // Section versions ("fork a section"): frozen snapshots of this chapter — content AND the
+    // notes that belong to it, so a restored draft carries its own notes rather than mis-anchoring
+    // the live section's. Emitted ONLY when the chapter has versions, so a chapter without history
+    // serializes byte-for-byte as before (no existing project's hash changes). Order is preserved
+    // (append-only, newest last on disk) and is meaningful, so it is NOT sorted.
+    const versions = (ch.versions || []).map(v => `
+        <version id="${xe(v.id)}" label="${xe(v.label)}" createdAt="${xe(v.createdAt)}" updatedAt="${xe(v.updatedAt)}">
+          <content>${xe(v.content)}</content>
+          <annotations>${annsXml(v.annotations)}
+          </annotations>
+        </version>`).join('');
     return `
-    <chapter id="${xe(ch.id)}" level="${ch.level || 1}" createdAt="${xe(ch.createdAt)}" updatedAt="${xe(ch.updatedAt)}"${ch.cursorPosition != null ? ` cursorPosition="${ch.cursorPosition}"` : ''}>
+    <chapter id="${xe(ch.id)}" level="${ch.level || 1}" createdAt="${xe(ch.createdAt)}" updatedAt="${xe(ch.updatedAt)}"${ch.liveLabel ? ` liveLabel="${xe(ch.liveLabel)}"` : ''}${ch.cursorPosition != null ? ` cursorPosition="${ch.cursorPosition}"` : ''}>
       <title>${xe(ch.title)}</title>
       <content>${xe(ch.content)}</content>
-      <annotations>${anns}
-      </annotations>
+      <annotations>${annsXml(ch.annotations)}
+      </annotations>${(ch.versions && ch.versions.length) ? `
+      <versions>${versions}
+      </versions>` : ''}
     </chapter>`;
   }).join('');
 
@@ -78,7 +98,8 @@ export function serializeOodbo(project) {
   <project id="${xe(project.id)}"${project.conflictOf ? ` conflictOf="${xe(project.conflictOf)}"` : ''}>
     <title>${xe(project.title)}</title>
     <type>${xe(project.type || '')}</type>
-    <activeChapterId>${xe(project.activeChapterId)}</activeChapterId>
+    <activeChapterId>${xe(project.activeChapterId)}</activeChapterId>${(project.tags && project.tags.length) ? `
+    <tags>${project.tags.map(t => `<tag>${xe(t)}</tag>`).join('')}</tags>` : ''}
     <chapters>${chapters}
     </chapters>
   </project>
@@ -94,26 +115,39 @@ function extractRaw(xmlString) {
   const doc = new DOMParser().parseFromString(xmlString, 'application/xml');
   if (doc.querySelector('parsererror')) throw new Error('Invalid .oodbo XML');
 
-  const txt  = (parent, tag) => parent.querySelector(tag)?.textContent ?? '';
+  const txt  = (parent, sel) => parent.querySelector(sel)?.textContent ?? '';
   const attr = (el, a)       => (el.getAttribute(a) ?? '');
 
-  const chapters = Array.from(doc.querySelectorAll('chapter')).map(ch => ({
+  // Notes for a <chapter> or a <version>, scoped to that element's OWN <annotations> child —
+  // `:scope >` keeps a chapter from swallowing the annotations nested inside its <versions>.
+  const extractAnns = (parent) => Array.from(parent.querySelectorAll(':scope > annotations > annotation')).map(ann => ({
+    id:         attr(ann, 'id'),
+    start:      attr(ann, 'start'),
+    end:        attr(ann, 'end'),
+    anchorType: attr(ann, 'anchorType'),
+    colorIndex: attr(ann, 'colorIndex'),
+    createdAt:  attr(ann, 'createdAt'),
+    anchorText: txt(ann, 'anchorText'),
+    note:       txt(ann, 'note'),
+  }));
+
+  const chapters = Array.from(doc.querySelectorAll('chapters > chapter')).map(ch => ({
     id:             attr(ch, 'id'),
     level:          attr(ch, 'level'),
     createdAt:      attr(ch, 'createdAt'),
     updatedAt:      attr(ch, 'updatedAt'),
     cursorPosition: attr(ch, 'cursorPosition'),
-    title:          txt(ch, 'title'),
-    content:        txt(ch, 'content'),
-    annotations: Array.from(ch.querySelectorAll('annotation')).map(ann => ({
-      id:         attr(ann, 'id'),
-      start:      attr(ann, 'start'),
-      end:        attr(ann, 'end'),
-      anchorType: attr(ann, 'anchorType'),
-      colorIndex: attr(ann, 'colorIndex'),
-      createdAt:  attr(ann, 'createdAt'),
-      anchorText: txt(ann, 'anchorText'),
-      note:       txt(ann, 'note'),
+    liveLabel:      attr(ch, 'liveLabel'),
+    title:          txt(ch, ':scope > title'),
+    content:        txt(ch, ':scope > content'),
+    annotations:    extractAnns(ch),
+    versions: Array.from(ch.querySelectorAll(':scope > versions > version')).map(v => ({
+      id:          attr(v, 'id'),
+      label:       attr(v, 'label'),
+      createdAt:   attr(v, 'createdAt'),
+      updatedAt:   attr(v, 'updatedAt'),
+      content:     txt(v, ':scope > content'),
+      annotations: extractAnns(v),
     })),
   }));
 
@@ -124,6 +158,8 @@ function extractRaw(xmlString) {
     title:           txt(doc, 'project > title'),
     type:            txt(doc, 'project > type'),
     activeChapterId: txt(doc, 'activeChapterId'),
+    // Scoped selector so only the project's own tag nodes are read, never a stray <tag> elsewhere.
+    tags:            Array.from(doc.querySelectorAll('project > tags > tag')).map(t => t.textContent ?? ''),
     chapters,
   };
 }
@@ -138,6 +174,17 @@ export function parseOodbo(xmlString) {
   const now = () => new Date().toISOString();
   const uuid = () => (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : genId());
 
+  const fabAnns = (anns) => (anns || []).map(a => ({
+    id:         a.id || uuid(),
+    start:      parseInt(a.start, 10) || 0,
+    end:        parseInt(a.end, 10) || 0,
+    anchorType: a.anchorType || 'content',
+    colorIndex: parseInt(a.colorIndex, 10) || 0,
+    createdAt:  a.createdAt || now(),
+    anchorText: a.anchorText,
+    note:       a.note,
+  }));
+
   const chapters = raw.chapters.map(ch => ({
     id:             ch.id || uuid(),
     level:          parseInt(ch.level, 10) || 1,
@@ -146,16 +193,18 @@ export function parseOodbo(xmlString) {
     cursorPosition: ch.cursorPosition ? parseInt(ch.cursorPosition, 10) : undefined,
     title:          ch.title,
     content:        ch.content,
-    annotations: ch.annotations.map(a => ({
-      id:         a.id || uuid(),
-      start:      parseInt(a.start, 10) || 0,
-      end:        parseInt(a.end, 10) || 0,
-      anchorType: a.anchorType || 'content',
-      colorIndex: parseInt(a.colorIndex, 10) || 0,
-      createdAt:  a.createdAt || now(),
-      anchorText: a.anchorText,
-      note:       a.note,
-    })),
+    annotations:    fabAnns(ch.annotations),
+    ...(ch.liveLabel ? { liveLabel: ch.liveLabel } : {}),
+    ...((ch.versions && ch.versions.length) ? {
+      versions: ch.versions.map(v => ({
+        id:          v.id || uuid(),
+        label:       v.label || '',
+        createdAt:   v.createdAt || now(),
+        updatedAt:   v.updatedAt || v.createdAt || now(),
+        content:     v.content,
+        annotations: fabAnns(v.annotations),
+      })),
+    } : {}),
   }));
 
   return {
@@ -163,6 +212,7 @@ export function parseOodbo(xmlString) {
     title:           raw.title || 'Untitled',
     ...(raw.conflictOf ? { conflictOf: raw.conflictOf } : {}),
     ...(raw.type ? { type: raw.type } : {}),
+    ...((raw.tags && raw.tags.length) ? { tags: raw.tags.slice() } : {}),
     activeChapterId: chapters.find(c => c.id === raw.activeChapterId) ? raw.activeChapterId : chapters[0]?.id,
     chapters,
   };
@@ -184,6 +234,15 @@ function canonicalModel(p) {
   // the two sides agree. No-op for LF-only content, so existing hashes are unchanged.
   const str = v => (v == null ? '' : String(v).replace(/\r\n?/g, '\n'));
   const int = (v, d = 0) => { const n = parseInt(v, 10); return Number.isNaN(n) ? d : n; };
+  const canonAnns = (anns) => (anns || []).map(a => ({
+    id:         str(a.id),
+    start:      int(a.start, 0),
+    end:        int(a.end, 0),
+    anchorType: a.anchorType == null || a.anchorType === '' ? 'content' : String(a.anchorType),
+    colorIndex: int(a.colorIndex, 0),
+    anchorText: str(a.anchorText),
+    note:       str(a.note),
+  }));
   return {
     id:    str(p.id),
     title: str(p.title),
@@ -197,20 +256,28 @@ function canonicalModel(p) {
     // change the hash, or the resolution would never be pushed and the other device would
     // badge the pair forever.
     ...(p.conflictOf ? { conflictOf: str(p.conflictOf) } : {}),
+    // Tags: hashed ONLY when the project has any (emit-only-when-set → existing projects
+    // unchanged). Sorted so a different insertion order on two devices is not treated as a
+    // divergence (tags are a set, not a sequence). Case preserved as stored; the UI dedupes
+    // case-insensitively at input time.
+    ...(p.tags && p.tags.length ? { tags: [...p.tags].map(str).sort() } : {}),
     chapters: (p.chapters || []).map(ch => ({
       id:      str(ch.id),
       level:   int(ch.level, 1),
       title:   str(ch.title),
       content: str(ch.content),
-      annotations: (ch.annotations || []).map(a => ({
-        id:         str(a.id),
-        start:      int(a.start, 0),
-        end:        int(a.end, 0),
-        anchorType: a.anchorType == null || a.anchorType === '' ? 'content' : String(a.anchorType),
-        colorIndex: int(a.colorIndex, 0),
-        anchorText: str(a.anchorText),
-        note:       str(a.note),
-      })),
+      // liveLabel: the live draft's name. Hashed only when set (existing chapters have none →
+      // byte-identical) so renaming the live draft syncs like a version rename does.
+      ...(ch.liveLabel ? { liveLabel: str(ch.liveLabel) } : {}),
+      annotations: canonAnns(ch.annotations),
+      // Section versions: hashed ONLY when present. Order preserved (append-only history).
+      // createdAt excluded (immutable, zero divergence signal — consistent with chapters);
+      // label IS hashed so a rename syncs; a version carries its own snapshotted notes.
+      ...(ch.versions && ch.versions.length ? {
+        versions: ch.versions.map(v => ({
+          id: str(v.id), label: str(v.label), content: str(v.content), annotations: canonAnns(v.annotations),
+        })),
+      } : {}),
     })),
   };
 }

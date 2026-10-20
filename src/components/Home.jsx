@@ -300,6 +300,10 @@ export default function Home({ user, onOpenProject, onNewProject, onSignOut, onS
   const [restoringId,      setRestoringId]      = useState(null);    // projectId being restored (shows "Restoring…")
   const [exportTarget,   setExportTarget]   = useState(null);
   const [shareTarget,    setShareTarget]    = useState(null);
+  const [tagTarget,      setTagTarget]      = useState(null);   // project whose tags are being edited
+  const [tagInput,       setTagInput]       = useState('');
+  const [selectedTags,   setSelectedTags]   = useState([]);     // Home list filter selection
+  const [tagMode,        setTagMode]        = useState('any');  // 'any' (OR, widen) | 'all' (AND, narrow)
   const [shareLinks,     setShareLinks]     = useState({});   // { [projectId]: driveFileId } — derived from project.shares; shareUrl(fileId) = /s/ link
   const [shareStatuses,  setShareStatuses]  = useState(() => {
     try { return JSON.parse(localStorage.getItem(`fwd:share-statuses:${user?.email || ''}`) || '{}'); } catch { return {}; }
@@ -1044,7 +1048,27 @@ export default function Home({ user, onOpenProject, onNewProject, onSignOut, onS
   const searchResults = useMemo(() => (searching ? searchAll(projects, submittedQuery) : null), [searching, submittedQuery, projects]);
   const projectById   = useMemo(() => new Map(projects.map(p => [p.id, p])), [projects]);
   const resultById    = useMemo(() => (searchResults ? new Map(searchResults.map(r => [r.projectId, r])) : null), [searchResults]);
-  const displayList   = searchResults ? searchResults.map(r => projectById.get(r.projectId)).filter(Boolean) : sorted;
+
+  // Every tag in use, de-duped case-insensitively (first-seen casing wins), alphabetical.
+  const allTags = useMemo(() => {
+    const seen = new Map();
+    for (const p of projects) for (const t of (p.tags || [])) {
+      const k = t.toLowerCase(); if (!seen.has(k)) seen.set(k, t);
+    }
+    return [...seen.values()].sort((a, b) => a.localeCompare(b));
+  }, [projects]);
+
+  // Tag filter: Any = match at least one selected tag (widen), All = match every one (narrow).
+  // No selection = no-op. Applied on top of search results or the sorted list alike.
+  const tagFilter = (list) => {
+    if (!selectedTags.length) return list;
+    const sel = selectedTags.map(t => t.toLowerCase());
+    return list.filter(p => {
+      const pt = (p.tags || []).map(t => t.toLowerCase());
+      return tagMode === 'all' ? sel.every(t => pt.includes(t)) : sel.some(t => pt.includes(t));
+    });
+  };
+  const displayList = tagFilter(searchResults ? searchResults.map(r => projectById.get(r.projectId)).filter(Boolean) : sorted);
 
   // Binned matches — shown (not opened) below the active results when "search bin" is on. The user
   // restores from the bin to access them; clicking a binned row opens the bin panel.
@@ -1077,11 +1101,62 @@ export default function Home({ user, onOpenProject, onNewProject, onSignOut, onS
     const sid = shareLinks[id];
     return sid && (shareStatuses[sid] ?? 'active') === 'active';
   };
+  // ── Tags (project organization) ─────────────────────────────────────────────
+  // Normalize a tag: trim + collapse inner whitespace. Empty → null.
+  function normTag(t) { const s = (t || '').trim().replace(/\s+/g, ' '); return s || null; }
+
+  // Persist a project's tags: write to IDB + arm the sync outbox + update UI, mirroring
+  // persistProjectShare. Clearing all tags drops the key so the project serializes
+  // byte-identically (no spurious re-sync). Tags ARE hashed, so this change actually syncs.
+  async function persistProjectTags(projectId, tags) {
+    const cur = projects.find(p => p.id === projectId);
+    if (!cur) return;
+    const clean = [];
+    const seen  = new Set();
+    for (const t of tags) {
+      const n = normTag(t);
+      if (n && !seen.has(n.toLowerCase())) { seen.add(n.toLowerCase()); clean.push(n); }
+    }
+    const updated = { ...cur };
+    if (clean.length) updated.tags = clean; else delete updated.tags;
+    try { await writeProjectToIDB(updated, user?.email); } catch {}
+    getEngine()?.markDirty(updated.id, updated);
+    setProjects(prev => prev.map(x => x.id === projectId ? updated : x));
+    setTagTarget(t => (t && t.id === projectId ? updated : t));   // keep the open modal in sync
+  }
+
+  function addTagToTarget(raw) {
+    if (!tagTarget) return;
+    const n = normTag(raw);
+    setTagInput('');
+    if (!n) return;
+    const existing = tagTarget.tags || [];
+    if (existing.some(t => t.toLowerCase() === n.toLowerCase())) return;
+    persistProjectTags(tagTarget.id, [...existing, n]);
+  }
+  function removeTagFromTarget(tag) {
+    if (!tagTarget) return;
+    persistProjectTags(tagTarget.id, (tagTarget.tags || []).filter(t => t !== tag));
+  }
+  function toggleFilterTag(tag) {
+    setSelectedTags(prev => prev.some(t => t.toLowerCase() === tag.toLowerCase())
+      ? prev.filter(t => t.toLowerCase() !== tag.toLowerCase())
+      : [...prev, tag]);
+  }
+
+  // Tiny chips rendered on each project row.
+  function tagChips(p) {
+    return (p.tags || []).map(t => (
+      <span key={t} style={{ fontFamily: 'var(--fm)', fontSize: 10, border: '1px solid var(--bd)', color: 'var(--tx-dim)', padding: '1px 6px', borderRadius: 2, marginLeft: 4 }}>{t}</span>
+    ));
+  }
+
   function rowActionLinks(p, th) {
     return (
       <>
         <button style={s.rowLink} onClick={() => handleCopyProject(p)}>copy</button>
         <button style={s.rowLink} onClick={() => setExportTarget(p)}>export</button>
+        <button style={s.rowLink} onClick={() => setTagTarget(p)}>tags</button>
         {/* Sharing needs the user's cloud (Drive) — only cloud accounts, never local-only desktop ones. */}
         {user?.provider && (
           <button style={{ ...s.rowLink, ...(shareState(p.id) ? { color: '#4a7c4a' } : {}) }} onClick={() => setShareTarget(p)}>{shareState(p.id) ? 'share ✓' : 'share'}</button>
@@ -1250,6 +1325,35 @@ export default function Home({ user, onOpenProject, onNewProject, onSignOut, onS
         </div>
         )}
 
+        {/* Tag filter bar — appears once any project is tagged */}
+        {projects.length > 0 && allTags.length > 0 && (
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, margin: '2px 0 12px' }}>
+            <span style={{ fontFamily: 'var(--fm)', fontSize: 11, color: 'var(--tx-dim)' }}>Tags:</span>
+            {allTags.map(t => {
+              const on = selectedTags.some(x => x.toLowerCase() === t.toLowerCase());
+              return (
+                <button key={t} onClick={() => toggleFilterTag(t)}
+                  style={{ fontFamily: 'var(--fm)', fontSize: 11, padding: '3px 9px', cursor: 'pointer', borderRadius: 2, border: '1px solid var(--bd)', background: on ? 'var(--ph)' : 'transparent', color: on ? 'var(--bg)' : 'var(--tx-dim)' }}>
+                  {t}
+                </button>
+              );
+            })}
+            {selectedTags.length > 1 && (
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, marginLeft: 4 }}>
+                <label style={{ fontFamily: 'var(--fm)', fontSize: 11, color: 'var(--tx-dim)', cursor: 'pointer' }}>
+                  <input type="radio" name="fwd-tagmode" checked={tagMode === 'any'} onChange={() => setTagMode('any')} style={{ margin: '0 4px 0 0' }} />Any
+                </label>
+                <label style={{ fontFamily: 'var(--fm)', fontSize: 11, color: 'var(--tx-dim)', cursor: 'pointer' }}>
+                  <input type="radio" name="fwd-tagmode" checked={tagMode === 'all'} onChange={() => setTagMode('all')} style={{ margin: '0 4px 0 0' }} />All
+                </label>
+              </span>
+            )}
+            {selectedTags.length > 0 && (
+              <button onClick={() => setSelectedTags([])} style={{ fontFamily: 'var(--fm)', fontSize: 11, background: 'transparent', border: 'none', color: 'var(--tx-faint)', cursor: 'pointer' }}>clear</button>
+            )}
+          </div>
+        )}
+
         {/* ── Jump back in ── (hidden while searching) */}
         {!loading && !searching && jumpBack && (() => {
           const { bestProject, bestChapter } = jumpBack;   // memoized above — not recomputed per keystroke
@@ -1375,6 +1479,7 @@ export default function Home({ user, onOpenProject, onNewProject, onSignOut, onS
                             {wc > 0 && ` · ${plWords(wc)}`}
                             {sc > 0 && ` · ${sc} ${entryLabel}`}
                           </span>
+                          {tagChips(p)}
                         </span>
                         <div style={{ position: 'relative' }} ref={menuRow === p.id ? rowMenuRef : null} onClick={e => e.stopPropagation()}>
                           <button style={s.rowMenuBtn} onClick={() => setMenuRow(menuRow === p.id ? null : p.id)} aria-label="Project actions">···</button>
@@ -1382,6 +1487,7 @@ export default function Home({ user, onOpenProject, onNewProject, onSignOut, onS
                             <div style={s.rowMenu}>
                               <button style={s.rowMenuItem} onClick={() => { handleCopyProject(p); setMenuRow(null); }}>Copy</button>
                               <button style={s.rowMenuItem} onClick={() => { setExportTarget(p); setMenuRow(null); }}>Export</button>
+                              <button style={s.rowMenuItem} onClick={() => { setTagTarget(p); setMenuRow(null); }}>Tags</button>
                               {user?.provider && (
                                 <button style={s.rowMenuItem} onClick={() => { setShareTarget(p); setMenuRow(null); }}>{shareState(p.id) ? 'Share ✓' : 'Share'}</button>
                               )}
@@ -1403,6 +1509,7 @@ export default function Home({ user, onOpenProject, onNewProject, onSignOut, onS
                             {wc > 0 && ` · ${plWords(wc)}`}
                             {sc > 0 && ` · ${sc} ${entryLabel}`}
                           </span>
+                          {tagChips(p)}
                         </span>
                       </div>
                       <div data-actions style={{ ...s.rowActions, opacity: 0, pointerEvents: 'none', transition: 'opacity 0.12s' }} onClick={e => e.stopPropagation()}>
@@ -1670,6 +1777,42 @@ export default function Home({ user, onOpenProject, onNewProject, onSignOut, onS
                   <button style={btn(th, 'ghost', { mobile: isMobile })} onClick={() => setShareTarget(null)}>Close</button>
                 </div>
               </>
+          </div>
+        </div>
+      )}
+
+      {/* Tag editor */}
+      {tagTarget && (
+        <div style={dg.overlay} onClick={() => { setTagTarget(null); setTagInput(''); }}>
+          <BodyScrollLock />
+          <div style={{ ...dg.box, ...(isMobile ? {} : { width: 420 }) }} onClick={e => e.stopPropagation()}>
+            <p style={dg.title}>Tags for "{tagTarget.title || 'Untitled'}"</p>
+            <div style={dg.rule} />
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, margin: '8px 0 12px' }}>
+              {(tagTarget.tags || []).length === 0 && <span style={{ fontFamily: 'var(--fm)', fontSize: 11, color: 'var(--tx-faint)', fontStyle: 'italic' }}>No tags yet.</span>}
+              {(tagTarget.tags || []).map(t => (
+                <span key={t} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontFamily: 'var(--fm)', fontSize: 11, border: '1px solid var(--bd)', background: 'var(--bg2)', color: 'var(--tx)', padding: '3px 8px', borderRadius: 2 }}>
+                  {t}
+                  <button onClick={() => removeTagFromTarget(t)} aria-label={`Remove ${t}`} style={{ background: 'transparent', border: 'none', color: 'var(--tx-dim)', cursor: 'pointer', padding: 0, lineHeight: 1, fontSize: 13 }}>×</button>
+                </span>
+              ))}
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <input
+                value={tagInput}
+                onChange={e => setTagInput(e.target.value)}
+                onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addTagToTarget(tagInput); } }}
+                placeholder="Add a tag…"
+                list="fwd-all-tags"
+                style={{ flex: 1, fontFamily: 'var(--fm)', fontSize: 12, border: '1px solid var(--bd)', background: 'var(--bg2)', color: 'var(--tx)', padding: '6px 8px', outline: 'none' }}
+                autoFocus
+              />
+              <datalist id="fwd-all-tags">{allTags.map(t => <option key={t} value={t} />)}</datalist>
+              <button style={btn(th, 'secondary', { mobile: isMobile })} onClick={() => addTagToTarget(tagInput)}>Add</button>
+            </div>
+            <div style={dg.actions}>
+              <button style={btn(th, 'ghost', { mobile: isMobile })} onClick={() => { setTagTarget(null); setTagInput(''); }}>Done</button>
+            </div>
           </div>
         </div>
       )}

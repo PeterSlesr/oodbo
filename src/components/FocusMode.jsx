@@ -15,7 +15,8 @@ function countWords(text) {
   return (text || '').trim() ? (text || '').trim().split(/\s+/).filter(Boolean).length : 0;
 }
 
-// The app's colour schemes (shared with the header picker via localStorage 'fwd:crt-scheme').
+// The app's colour schemes. Forward Mode persists its OWN choice under 'fwd:crt-scheme:forward'
+// (independent of the editor/app scheme); the list of options is the same everywhere.
 const SCHEMES = [['green', '◉ GREEN'], ['amber', '◉ AMBER'], ['dark', '◉ DARK'], ['light', '◉ LIGHT'], ['parchment', '◉ PARCHMENT']];
 
 function esc(s) {
@@ -42,10 +43,12 @@ export default function FocusMode({ chapter, onPublish, onCancel, journalMode, a
   // Report live text up so the Editor can persist a crash-recovery draft (it owns the
   // debounce). Empty text is a no-op there; a resumed session re-saves itself, harmlessly.
   useEffect(() => { onDraftChange?.(text); }, [text]);
-  // Colour scheme — shared app-wide. Applied as data-scheme on the overlay so the writer can
-  // switch it mid-session and the whole surface (via CSS vars) recolours instantly.
+  // Colour scheme — Forward Mode remembers its OWN scheme (key 'fwd:crt-scheme:forward'), separate
+  // from the rest of the app, so you can write forward in a darker look while the editor stays e.g.
+  // parchment. Falls back to the shared app scheme the first time (until you pick one here). Applied
+  // as data-scheme on the overlay so switching mid-session recolours the whole surface instantly.
   const [scheme, setScheme]           = useState(() => {
-    try { return localStorage.getItem('fwd:crt-scheme') || 'green'; } catch { return 'green'; }
+    try { return localStorage.getItem('fwd:crt-scheme:forward') || localStorage.getItem('fwd:crt-scheme') || 'green'; } catch { return 'green'; }
   });
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const themeMenuRef = useRef(null);
@@ -243,7 +246,7 @@ export default function FocusMode({ chapter, onPublish, onCancel, journalMode, a
               {SCHEMES.map(([k, label]) => (
                 <button key={k} role="option" aria-selected={scheme === k}
                   className={`crt-menu-item${scheme === k ? ' on' : ''}`}
-                  onClick={() => { setScheme(k); try { localStorage.setItem('fwd:crt-scheme', k); } catch {} setThemeMenuOpen(false); focusInput(); }}
+                  onClick={() => { setScheme(k); try { localStorage.setItem('fwd:crt-scheme:forward', k); } catch {} setThemeMenuOpen(false); focusInput(); }}
                 >{label}</button>
               ))}
             </div>

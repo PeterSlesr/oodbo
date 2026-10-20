@@ -29,7 +29,9 @@ function reqToPromise(req) {
   return new Promise((res, rej) => { req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error); });
 }
 
-// draft: { projectId, chapterId, text }. updatedAt is stamped here.
+// draft: { projectId, chapterId, text, cursor, draftId }. updatedAt is stamped here.
+// draftId identifies WHICH section draft the tear belongs to (LIVE_ID for the live draft, else a
+// version id), so recovery restores it onto the right draft, not just the section's live one.
 export async function saveForwardDraft(draft) {
   try {
     const db = await openDB();

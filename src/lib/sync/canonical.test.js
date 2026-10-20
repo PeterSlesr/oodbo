@@ -284,6 +284,146 @@ describe('conflictOf — pairs a fork to its original', () => {
   });
 });
 
+// ── Tags: organize projects. Synced, order-insensitive, free when absent. ───────
+describe('tags — organize projects, synced, order-insensitive', () => {
+  it('cost an ordinary project NOTHING when absent (no key, no hash change)', () => {
+    expect(canonicalString(sample())).not.toContain('tags');
+    expect(serializeOodbo(sample())).toBe(legacyProjectToXml(sample()));
+  });
+
+  it('survive the round trip to file and back', () => {
+    const xml = serializeOodbo({ ...sample(), tags: ['novel', 'draft'] });
+    expect(xml).toContain('<tag>novel</tag>');
+    expect(parseOodbo(xml).tags).toEqual(['novel', 'draft']);
+  });
+
+  it('change the hash when added or removed (so a tag edit actually syncs)', async () => {
+    const plain  = sample();
+    const tagged = { ...sample(), tags: ['novel'] };
+    expect(await canonicalHash(tagged)).not.toBe(await canonicalHash(plain));
+    const { tags, ...untagged } = tagged;
+    expect(await canonicalHash(untagged)).toBe(await canonicalHash(plain));
+  });
+
+  it('are order-insensitive (a set, not a sequence — no phantom conflict from ordering)', async () => {
+    const a = { ...sample(), tags: ['novel', 'draft', '2026'] };
+    const b = { ...sample(), tags: ['2026', 'novel', 'draft'] };
+    expect(await canonicalHash(a)).toBe(await canonicalHash(b));
+  });
+
+  it('hash the same from file as from live object (no device disagreement)', async () => {
+    const tagged = { ...sample(), tags: ['novel', 'draft'] };
+    expect(await hashXml(serializeOodbo(tagged))).toBe(await canonicalHash(tagged));
+  });
+
+  it('escape XML-significant characters in a tag', () => {
+    const xml = serializeOodbo({ ...sample(), tags: ['a & b < c'] });
+    expect(parseOodbo(xml).tags).toEqual(['a & b < c']);
+  });
+});
+
+// ── Section versions: keep old drafts ("fork a section"). Synced, free when absent.
+describe('section versions — keep old drafts, synced', () => {
+  const withVersions = () => {
+    const p = sample();
+    p.chapters[0].versions = [
+      { id: 'v1', label: 'original',     createdAt: '2026-07-08T06:39:56.895Z', content: 'first draft' },
+      { id: 'v2', label: 'tighter open', createdAt: '2026-07-10T00:00:00.000Z', content: 'second draft' },
+    ];
+    return p;
+  };
+
+  it('cost a chapter NOTHING when absent (byte-identical, no versions key)', () => {
+    expect(canonicalString(sample())).not.toContain('versions');
+    expect(serializeOodbo(sample())).toBe(legacyProjectToXml(sample()));
+  });
+
+  it('survive the round trip to file and back, in order', () => {
+    const round = parseOodbo(serializeOodbo(withVersions()));
+    expect(round.chapters[0].versions).toHaveLength(2);
+    expect(round.chapters[0].versions.map(v => v.label)).toEqual(['original', 'tighter open']);
+    expect(round.chapters[0].versions[0].content).toBe('first draft');
+    // the chapter's own <content> must not be confused with a version's <content>
+    expect(round.chapters[0].content).toBe(sample().chapters[0].content);
+    // a chapter without versions gains no versions field
+    expect(round.chapters[1]).not.toHaveProperty('versions');
+  });
+
+  it('change the hash when a version is added, relabeled, edited, or removed', async () => {
+    const base = sample();
+    const v    = withVersions();
+    expect(await canonicalHash(v)).not.toBe(await canonicalHash(base));
+
+    const relabel = withVersions(); relabel.chapters[0].versions[0].label = 'renamed';
+    expect(await canonicalHash(relabel)).not.toBe(await canonicalHash(v));
+
+    const edited = withVersions(); edited.chapters[0].versions[1].content = 'changed';
+    expect(await canonicalHash(edited)).not.toBe(await canonicalHash(v));
+
+    const removed = withVersions(); removed.chapters[0].versions.pop();
+    expect(await canonicalHash(removed)).not.toBe(await canonicalHash(v));
+  });
+
+  it('do not hash a version createdAt (timestamp is not divergence signal)', async () => {
+    const a = withVersions();
+    const b = withVersions(); b.chapters[0].versions[0].createdAt = '1999-01-01T00:00:00.000Z';
+    expect(await canonicalHash(a)).toBe(await canonicalHash(b));
+  });
+
+  it('hash the same from file as from live object', async () => {
+    const v = withVersions();
+    expect(await hashXml(serializeOodbo(v))).toBe(await canonicalHash(v));
+  });
+
+  it('carry an updatedAt that round-trips but is NOT hashed (timestamp, like the chapter one)', async () => {
+    const v = withVersions();
+    v.chapters[0].versions[0].updatedAt = '2026-07-20T00:00:00.000Z';
+    const round = parseOodbo(serializeOodbo(v));
+    expect(round.chapters[0].versions[0].updatedAt).toBe('2026-07-20T00:00:00.000Z');
+    const a = withVersions(); a.chapters[0].versions[0].updatedAt = '2026-07-20T00:00:00.000Z';
+    const b = withVersions(); b.chapters[0].versions[0].updatedAt = '2099-01-01T00:00:00.000Z';
+    expect(await canonicalHash(a)).toBe(await canonicalHash(b));
+  });
+
+  it('snapshot their own notes (annotations travel with the draft, not the live section)', async () => {
+    const v = withVersions();
+    v.chapters[0].versions[0].annotations = [
+      { id: 'va1', start: 0, end: 5, anchorType: 'content', colorIndex: 1,
+        createdAt: '2026-07-08T06:40:00.000Z', anchorText: 'first', note: 'a note on the old draft' },
+    ];
+    const round = parseOodbo(serializeOodbo(v));
+    expect(round.chapters[0].versions[0].annotations[0]).toMatchObject({
+      start: 0, end: 5, anchorText: 'first', note: 'a note on the old draft',
+    });
+    // a version's notes are NOT leaked into the chapter's own notes
+    expect(round.chapters[0].annotations).toHaveLength(1);
+    expect(round.chapters[0].annotations[0].note).toBe('a note');
+    // and a version note change is a real, syncable change
+    expect(await hashXml(serializeOodbo(v))).toBe(await canonicalHash(v));
+    const changed = parseOodbo(serializeOodbo(v));
+    changed.chapters[0].versions[0].annotations[0].note = 'edited';
+    expect(await canonicalHash(changed)).not.toBe(await canonicalHash(v));
+  });
+});
+
+// ── liveLabel: the live draft's name (multi-draft model). Synced, free when absent. ─
+describe('liveLabel — the live draft name', () => {
+  it('costs an ordinary chapter NOTHING when absent (no key, byte-identical)', () => {
+    expect(canonicalString(sample())).not.toContain('liveLabel');
+    expect(serializeOodbo(sample())).toBe(legacyProjectToXml(sample()));
+  });
+
+  it('round-trips and changes the hash when set or renamed (so a rename syncs)', async () => {
+    const plain   = sample();
+    const labeled = sample(); labeled.chapters[0].liveLabel = 'amber harbor created Oct 14';
+    const xml = serializeOodbo(labeled);
+    expect(xml).toContain('liveLabel="amber harbor created Oct 14"');
+    expect(parseOodbo(xml).chapters[0].liveLabel).toBe('amber harbor created Oct 14');
+    expect(await canonicalHash(labeled)).not.toBe(await canonicalHash(plain));
+    expect(await hashXml(serializeOodbo(labeled))).toBe(await canonicalHash(labeled));
+  });
+});
+
 describe('canonicalString — structure sanity', () => {
   it('includes only allowlisted fields; excludes UI state and all timestamps', () => {
     const s = canonicalString(sample());
