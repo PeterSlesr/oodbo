@@ -33,7 +33,7 @@ import { loadGuestDraft, saveGuestDraft, clearGuestDraft } from '../lib/guestSto
 import { openDB } from '../lib/sync/store.js';   // single IDB opener (v4) — see store.js
 import { serializeOodbo, parseOodbo } from '../lib/sync/canonical.js';   // single serializer
 import { getEngine } from '../lib/sync/client.js';
-import { diffChapterContent } from '../lib/docDiff.js';   // word-level redline (shared with Review/Conflict)
+import CompareDraftModal from './CompareDraftModal.jsx';   // draft redline with prev/next hunk nav
 import { LIVE_ID, liveDraft, findDraft, makeDraft, makeLiveChanges, renameDraftChanges, deleteDraftChanges } from '../lib/versions.js';
 import { defaultDraftLabel } from '../lib/names.js';
 import { saveForwardDraft, loadForwardDraft, clearForwardDraft } from '../lib/forwardDraft.js';
@@ -3966,31 +3966,16 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
       {compareVersionId && activeChapter && (() => {
         const v = (activeChapter.versions || []).find(x => x.id === compareVersionId);
         if (!v) return null;
-        // old = the version, new = the LIVE draft → "added" is written since the version,
-        // "removed" was in the version but is gone from the live draft. Always vs live (chapter
-        // content), regardless of which draft is open in the editor.
-        const parts = diffChapterContent(activeChapter.content || '', v.content || '');
         return (
-          <div style={dg.overlay} onClick={() => setCompareVersionId(null)}>
-            <BodyScrollLock />
-            <div style={{ ...dg.box, maxWidth: 680, width: 'calc(100vw - 32px)', boxSizing: 'border-box' }} onClick={e => e.stopPropagation()}>
-              <p style={dg.title}>Compare: “{v.label || 'version'}” → Live</p>
-              <div style={dg.rule} />
-              <p style={{ ...dg.body, display: 'flex', gap: 14, flexWrap: 'wrap' }}>
-                <span><span style={{ background: 'rgba(90,200,90,0.28)', padding: '0 4px' }}>added</span> in Live</span>
-                <span><span style={{ background: 'rgba(220,70,70,0.28)', textDecoration: 'line-through', padding: '0 4px' }}>removed</span> since this version</span>
-              </p>
-              <div style={{ fontFamily: 'var(--fm)', fontSize: 13, lineHeight: 1.7, whiteSpace: 'pre-wrap', maxHeight: '50vh', overflow: 'auto', border: `1px solid ${th.chromeBorder}`, padding: 12, color: th.chromeText }}>
-                {parts.map((p, i) => (
-                  <span key={i} style={p.added ? { background: 'rgba(90,200,90,0.28)', textDecoration: 'underline' } : p.removed ? { background: 'rgba(220,70,70,0.28)', textDecoration: 'line-through', opacity: 0.85 } : undefined}>{p.value}</span>
-                ))}
-              </div>
-              <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 14 }}>
-                <button style={btn(th, 'ghost', { mobile: isMobile })} onClick={() => setCompareVersionId(null)}>Keep Live</button>
-                {!isReadOnly && <button style={btn(th, 'primary', { mobile: isMobile })} onClick={() => handleMakeLive(v.id)}>Make this draft live</button>}
-              </div>
-            </div>
-          </div>
+          <CompareDraftModal
+            th={th} isMobile={isMobile} dg={dg}
+            versionLabel={v.label}
+            liveContent={activeChapter.content || ''}
+            versionContent={v.content || ''}
+            canMakeLive={!isReadOnly}
+            onMakeLive={() => handleMakeLive(v.id)}
+            onClose={() => setCompareVersionId(null)}
+          />
         );
       })()}
 
