@@ -10,7 +10,7 @@ import { publishShare, unpublishShare } from '../lib/share.js';
 import { getShareAccessToken } from '../lib/providerSession.js';
 import { encodeEntry, decodeEntry, hasVaultKey } from '../lib/localVault.js';
 import { mirrorProjectToAppData, removeProjectFromAppData, writeAppDataSidecar, saveBlobToDisk } from '../lib/desktopSave.js';
-import { IS_TAURI } from '../lib/platform.js';
+import { IS_TAURI, SHARE_ORIGIN } from '../lib/platform.js';
 import AccountSecurity from './AccountSecurity.jsx';
 import { openDB } from '../lib/sync/store.js';   // single IDB opener (v4) — see store.js
 import { getEngine, getSyncBadges, resolveConflict, reassignFork } from '../lib/sync/client.js';
@@ -23,6 +23,7 @@ import { useOnline } from '../lib/useOnline.js';
 import { serializeOodbo, parseOodbo } from '../lib/sync/canonical.js';   // single serializer
 
 const MS_STORE_URL  = 'https://marketplace.microsoft.com/en-us/product/office/WA200011123';
+const DESKTOP_APP_URL = 'https://apps.microsoft.com/detail/9pbjvcqw8nv5';   // the Windows desktop app in the Microsoft Store
 
 // Single serializer/parser (lib/sync/canonical.js). Note: the old local projectToXml here
 // dropped <type> and cursorPosition; canonical preserves them, so exports are now complete.
@@ -744,7 +745,7 @@ export default function Home({ user, onOpenProject, onNewProject, onSignOut, onS
   }
 
   // ── Share helpers ──────────────────────────────────────────────────────────
-  function shareUrl(id) { return `${window.location.origin}/s/${id}`; }
+  function shareUrl(id) { return `${SHARE_ORIGIN}/s/${id}`; }
 
   // External / static-page links. On web the native <a target="_blank"> handles
   // navigation, so this is a no-op. (On desktop this seam intercepts and opens
@@ -780,7 +781,7 @@ export default function Home({ user, onOpenProject, onNewProject, onSignOut, onS
       const prev = (cur.shares || {})['__project__'];
       if (prev?.fileId) { try { await unpublishShare({ getShareToken: getShareAccessToken, fileId: prev.fileId }); } catch (e) { console.warn('unpublish old failed:', e); } }
       const { fileId } = await publishShare({ getShareToken: getShareAccessToken, name: `${safe}.oodbo.json`, blob, mimeType: 'application/json' });
-      const url = `${window.location.origin}/s/${fileId}`;
+      const url = `${SHARE_ORIGIN}/s/${fileId}`;
       await persistProjectShare({ ...cur, shares: { ...(cur.shares || {}), '__project__': { fileId, url, publishedAt: snap.publishedAt } } });
       setShareLinks(prev2 => ({ ...prev2, [p.id]: fileId }));
     } catch (e) { console.warn('share failed:', e); }
@@ -838,7 +839,7 @@ export default function Home({ user, onOpenProject, onNewProject, onSignOut, onS
       const safe = ((snap.title || 'oodbo').replace(/[^\w .-]+/g, ' ').trim() || 'oodbo');
       const { fileId } = await publishShare({ getShareToken: getShareAccessToken, name: `${safe}.oodbo.json`, blob, mimeType: 'application/json' });
       try { await unpublishShare({ getShareToken: getShareAccessToken, fileId: sh.id }); } catch {}   // drop the old file
-      const url  = `${window.location.origin}/s/${fileId}`;
+      const url  = `${SHARE_ORIGIN}/s/${fileId}`;
       const slot = sh.chapter_id || '__project__';
       const p    = projects.find(x => x.id === sh.project_id);
       if (p) await persistProjectShare({ ...p, shares: { ...(p.shares || {}), [slot]: { fileId, url, publishedAt: snap.publishedAt } } });
@@ -1556,6 +1557,10 @@ export default function Home({ user, onOpenProject, onNewProject, onSignOut, onS
         <a href="/terms"   onClick={(e) => openExternal(e, '/terms')} target="_blank" rel="noopener noreferrer" style={s.footerLink}>terms</a>
         <span style={s.footerDot}>·</span>
         <a href={MS_STORE_URL} onClick={(e) => openExternal(e, MS_STORE_URL)} target="_blank" rel="noopener noreferrer" style={s.footerLink}>MS Word</a>
+        {!IS_TAURI && <>
+          <span style={s.footerDot}>·</span>
+          <a href={DESKTOP_APP_URL} onClick={(e) => openExternal(e, DESKTOP_APP_URL)} target="_blank" rel="noopener noreferrer" style={s.footerLink}>desktop app</a>
+        </>}
         {user && projects.length > 0 && <>
           <span style={s.footerDot}>·</span>
           <button style={s.footerBtn} onClick={openBin}>recycle bin</button>

@@ -26,7 +26,7 @@ import { publishShare, unpublishShare } from '../lib/share.js';
 import { getShareAccessToken } from '../lib/providerSession.js';
 import { encodeEntry, decodeEntry, hasVaultKey } from '../lib/localVault.js';
 import { mirrorProjectToAppData, saveBlobToDisk } from '../lib/desktopSave.js';
-import { IS_TAURI } from '../lib/platform.js';
+import { IS_TAURI, SHARE_ORIGIN } from '../lib/platform.js';
 import AccountSecurity from './AccountSecurity.jsx';
 import JSZip from 'jszip';
 import { loadGuestDraft, saveGuestDraft, clearGuestDraft } from '../lib/guestStore.js';
@@ -835,6 +835,7 @@ function layoutMarkers(anns, rawYs) {
 }
 
 const MS_STORE_URL = 'https://marketplace.microsoft.com/en-us/product/office/WA200011123';
+const DESKTOP_APP_URL = 'https://apps.microsoft.com/detail/9pbjvcqw8nv5';   // the Windows desktop app in the Microsoft Store
 
 // ── Component ─────────────────────────────────────────────────────────────────
 
@@ -1556,7 +1557,7 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
       }
       // Publish the snapshot to the user's visible Drive as "anyone with the link" (Option B).
       const { fileId } = await publishShare({ getShareToken: getShareAccessToken, name: `${safe}.oodbo.json`, blob, mimeType: 'application/json' });
-      const url = `${window.location.origin}/s/${fileId}`;   // our branded viewer link
+      const url = `${SHARE_ORIGIN}/s/${fileId}`;   // our branded viewer link
       // Record the share ON the project (syncs → visible on every device).
       setProjects(prev => {
         const next = prev.map(pr => pr.id === p.id
@@ -1600,13 +1601,16 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
   // share modal's existing callers don't need to change).
   function shareUrl(u) { return u; }
 
-  // Single source of truth = the synced project.shares; keep shareLinks in step with it.
+  // Single source of truth = the synced project.shares; keep shareLinks in step with it. The link
+  // is recomputed from the stable fileId + the CURRENT SHARE_ORIGIN, not from the stored url — so a
+  // share created on desktop (whose old stored url was https://tauri.localhost/...) still shows the
+  // correct public write.mercoogs.com link.
   useEffect(() => {
     const map = {};
     for (const pr of projects) {
       for (const [slot, info] of Object.entries(pr.shares || {})) {
-        if (!info?.url) continue;
-        map[shareKey(pr.id, slot === '__project__' ? null : slot)] = info.url;
+        if (!info?.fileId) continue;
+        map[shareKey(pr.id, slot === '__project__' ? null : slot)] = `${SHARE_ORIGIN}/s/${info.fileId}`;
       }
     }
     setShareLinks(map);
@@ -2996,6 +3000,10 @@ export default function Editor({ user, onSignIn, onSignOut, onGoHome = null, wel
       <a href="/terms" target="_blank" rel="noopener noreferrer" style={footerLinkStyle}>terms</a>
       <span style={footerDotStyle}>·</span>
       <a href={MS_STORE_URL} target="_blank" rel="noopener noreferrer" style={footerLinkStyle}>MS Word</a>
+      {!IS_TAURI && <>
+        <span style={footerDotStyle}>·</span>
+        <a href={DESKTOP_APP_URL} target="_blank" rel="noopener noreferrer" style={footerLinkStyle}>desktop app</a>
+      </>}
     </>
   );
 
